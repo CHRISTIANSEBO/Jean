@@ -6,6 +6,7 @@ import base64
 import contextvars
 import re
 import threading
+from urllib.parse import parse_qs, unquote
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from googleapiclient.discovery import build as _build_service
 from agent.file_handler import load_credentials_for_user
@@ -280,12 +281,21 @@ def unsubscribe_from_email(sender_email: str):
         mailto_match = re.search(r'<mailto:([^>]+)>', unsubscribe_header)
         if mailto_match:
             unsubscribe_address = mailto_match.group(1)
-            if '?subject=' in unsubscribe_address:
-                address, subject_part = unsubscribe_address.split('?subject=', 1)
-                subject = subject_part
+            # Per RFC 6068 a mailto: URI percent-encodes its headers and may
+            # carry multiple params (e.g. ?subject=Unsub%20me&body=stop). Split
+            # the address from the query, then decode the subject properly
+            # instead of treating the raw query string as the subject.
+            if '?' in unsubscribe_address:
+                address, query = unsubscribe_address.split('?', 1)
+                params = parse_qs(query, keep_blank_values=True)
+                subject_values = params.get('subject')
+                subject = subject_values[0] if subject_values else 'Unsubscribe'
             else:
                 address = unsubscribe_address
                 subject = 'Unsubscribe'
+
+            # The address itself is percent-encoded in the URI too.
+            address = unquote(address)
 
             # The header value comes from the sender (untrusted) — apply the
             # same recipient validation as send_email before using it.
