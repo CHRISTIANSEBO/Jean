@@ -322,6 +322,27 @@ class TestUnsubscribeFromEmail:
         )
         assert "No unsubscribe option" in result
 
+    def _send_mailto(self, header_value, confirm="y"):
+        """Drive unsubscribe_from_email with a mailto List-Unsubscribe header and
+        return (result, sent_message_as_bytes). sent is None when nothing sent."""
+        mock_service = MagicMock()
+        mock_service.users().messages().list().execute.return_value = {"messages": [{"id": "1"}]}
+        mock_service.users().messages().get().execute.return_value = {
+            "payload": {"headers": [{"name": "List-Unsubscribe", "value": header_value}]}
+        }
+        mock_service.users().messages().send().execute.return_value = {}
+        with patch("agent.tools._get_service", return_value=mock_service), \
+             patch("builtins.input", return_value=confirm):
+            from agent.tools import unsubscribe_from_email
+            result = unsubscribe_from_email.invoke({"sender_email": "sender@example.com"})
+        send_calls = mock_service.users().messages().send.call_args_list
+        sent_raw = None
+        for call in send_calls:
+            body = call.kwargs.get("body") or (call.args[1] if len(call.args) > 1 else None)
+            if isinstance(body, dict) and "raw" in body:
+                sent_raw = base64.urlsafe_b64decode(body["raw"]).decode()
+        return result, sent_raw
+
     def test_mailto_unsubscribe_sends_email(self):
         mock_service = MagicMock()
         mock_service.users().messages().list().execute.return_value = {"messages": [{"id": "1"}]}
@@ -338,6 +359,45 @@ class TestUnsubscribeFromEmail:
             from agent.tools import unsubscribe_from_email
             result = unsubscribe_from_email.invoke({"sender_email": "sender@example.com"})
         assert "Unsubscribe email sent" in result
+
+    def test_mailto_subject_is_percent_decoded(self):
+        # RFC 6068 mailto: headers are percent-encoded. The sent subject must be
+        # decoded, not the literal "Please%20Unsubscribe%20Me".
+        result, sent = self._send_mailto(
+            "<mailto:unsub@example.com?subject=Please%20Unsubscribe%20Me>"
+        )
+        assert "Unsubscribe email sent to unsub@example.com" in result
+        assert sent is not None
+        assert "subject: Please Unsubscribe Me" in sent
+        assert "%20" not in sent
+
+    def test_mailto_extra_params_do_not_leak_into_subject(self):
+        # A ?subject=...&body=... URI must not fold the body param into the
+        # subject line.
+        result, sent = self._send_mailto(
+            "<mailto:unsub@example.com?subject=Unsubscribe&body=remove%20me>"
+        )
+        assert "Unsubscribe email sent to unsub@example.com" in result
+        assert sent is not None
+        assert "subject: Unsubscribe" in sent
+        assert "body=remove" not in sent
+        assert "&body" not in sent
+        assert "remove me" not in sent
+
+    def test_mailto_without_subject_defaults_to_unsubscribe(self):
+        result, sent = self._send_mailto("<mailto:unsub@example.com>")
+        assert "Unsubscribe email sent to unsub@example.com" in result
+        assert sent is not None
+        assert "subject: Unsubscribe" in sent
+
+    def test_mailto_percent_encoded_address_decoded_and_validated(self):
+        # The local part may be percent-encoded; after decoding it should be a
+        # valid address and accepted.
+        result, sent = self._send_mailto(
+            "<mailto:un%73ub@example.com?subject=Unsubscribe>"  # %73 == 's'
+        )
+        assert "Unsubscribe email sent to unsub@example.com" in result
+        assert sent is not None
 
     def test_url_unsubscribe_returns_link(self):
         result = self._call(
