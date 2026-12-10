@@ -1,4 +1,7 @@
 import base64
+import tempfile
+from pathlib import Path
+
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -364,3 +367,71 @@ class TestUnsubscribeFromEmail:
             from agent.tools import unsubscribe_from_email
             result = unsubscribe_from_email.invoke({"sender_email": "sender@example.com"})
         assert result == "Unsubscribe cancelled by user."
+
+
+# ---------------------------------------------------------------------------
+# save_template — persistence, user scoping, and id generation
+# ---------------------------------------------------------------------------
+
+class TestSaveTemplate:
+    @pytest.fixture()
+    def db_module(self):
+        """Point the shared DB at a fresh temp file and build the schema.
+
+        agent.tools.save_template imports get_connection from agent.db at call
+        time, so redirecting agent.db.DB_PATH before invoking is sufficient to
+        isolate each test from the real database.
+        """
+        import agent.db as db
+        original = db.DB_PATH
+        db.DB_PATH = Path(tempfile.mkdtemp()) / "test.db"
+        db.init_db()
+        try:
+            yield db
+        finally:
+            db.DB_PATH = original
+
+    @staticmethod
+    def _rows(db):
+        with db.get_connection() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, user_id, name, subject, body FROM templates"
+            )]
+
+    def test_saves_template_and_confirms(self, db_module):
+        from agent.tools import save_template
+        result = save_template.invoke(
+            {"name": "Greeting", "subject": "Hello", "body": "Hi there"}
+        )
+        assert "Greeting" in result
+
+        rows = self._rows(db_module)
+        assert len(rows) == 1
+        assert rows[0]["name"] == "Greeting"
+        assert rows[0]["subject"] == "Hello"
+        assert rows[0]["body"] == "Hi there"
+
+    def test_defaults_to_empty_user_id_in_cli_mode(self, db_module):
+        # With no current_user_id set (CLI / single-user mode), templates are
+        # stored against the empty-string user id.
+        from agent.tools import save_template
+        save_template.invoke({"name": "T", "subject": "S", "body": "B"})
+        assert self._rows(db_module)[0]["user_id"] == ""
+
+    def test_scopes_template_to_current_user(self, db_module):
+        from agent import tools
+        token = tools.current_user_id.set("user-123")
+        try:
+            tools.save_template.invoke({"name": "T", "subject": "S", "body": "B"})
+        finally:
+            tools.current_user_id.reset(token)
+        assert self._rows(db_module)[0]["user_id"] == "user-123"
+
+    def test_generates_unique_32_char_hex_ids(self, db_module):
+        from agent.tools import save_template
+        save_template.invoke({"name": "A", "subject": "", "body": ""})
+        save_template.invoke({"name": "B", "subject": "", "body": ""})
+
+        ids = [r["id"] for r in self._rows(db_module)]
+        assert len(ids) == len(set(ids))  # unique
+        assert all(len(i) == 32 and all(c in "0123456789abcdef" for c in i) for i in ids)
